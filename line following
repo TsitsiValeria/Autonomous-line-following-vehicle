@@ -1,0 +1,748 @@
+import cv2
+import numpy as np
+from picamera2 import Picamera2
+import RPi.GPIO as GPIO
+import time
+from collections import Counter
+
+# =========================================================
+# ---------------- LINE FOLLOW TUNING ---------------------
+# =========================================================
+BASESPEED = 28
+HARD_TURN = 55
+DEADZONE = 45
+KP, KI, KD = 0.1, 0.000, 0.0
+
+FRAME_W, FRAME_H = 640, 480
+ROI_START = 0.10
+BLUR_K = 5
+THRESH_BLOCK = 31
+THRESH_C = 10
+MIN_AREA = 700
+
+# =========================================================
+# ---------------- COLOUR FOLLOWING -----------------------
+# =========================================================
+FOLLOW_BLACK = "BLACK"
+FOLLOW_RED = "RED"
+FOLLOW_YELLOW = "YELLOW"
+
+ALLOW_RED = True
+ALLOW_YELLOW = True
+
+track_mode = FOLLOW_BLACK
+colour_lost_count = 0
+COLOUR_LOST_LIMIT = 8
+
+LOWER_RED = np.array([114, 70, 100], dtype=np.uint8)
+UPPER_RED = np.array([131, 255, 230], dtype=np.uint8)
+
+LOWER_YELLOW = np.array([90, 40, 150], dtype=np.uint8)
+UPPER_YELLOW = np.array([130, 255, 255], dtype=np.uint8)
+
+COLOUR_TRIGGER_AREA = 900
+COLOUR_MIN_AREA = 500
+COLOUR_KERNEL = np.ones((5, 5), np.uint8)
+
+# =========================================================
+# ---------------- GPIO PINS ------------------------------
+# =========================================================
+ENA = 18
+ENB = 13
+IN1 = 23
+IN2 = 24
+IN3 = 27
+IN4 = 22
+PWM_FREQ = 500
+
+# =========================================================
+# ---------------- SYMBOL ORB -----------------------------
+# =========================================================
+TEMPLATE_DIR = "/home/pingshead/templates"
+
+TEMPLATES = {
+    "QR": [
+        f"{TEMPLATE_DIR}/qr.png",
+    ],
+    "Fingerprint": [
+        f"{TEMPLATE_DIR}/fingerprint.png",
+    ],
+    "Recycle": [
+        f"{TEMPLATE_DIR}/recycle.png",
+        f"{TEMPLATE_DIR}/recycle top.png",
+    ],
+    "Warning": [
+        f"{TEMPLATE_DIR}/warning.png",
+        f"{TEMPLATE_DIR}/warning bottom.png",
+    ],
+    "Emergency": [
+        f"{TEMPLATE_DIR}/emergency.png",
+    ],
+}
+
+orb = cv2.ORB_create(nfeatures=800)
+bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+
+# ORB / inspect tuning
+MIN_GOOD = 18
+INSPECT_TIME = 1.0
+CANDIDATE_MIN_AREA = 4000
+CANDIDATE_CONFIRM_FRAMES = 5
+ACTION_COOLDOWN = 1.0
+DISPLAY_LOCK_TIME = 2.0
+
+STOP_AFTER_WARNING = 5.0
+STOP_AFTER_EMERGENCY = 5.0
+RECYCLE_SPIN_TIME = 1.6
+RECYCLE_SPIN_SPEED = 68
+
+NO_LOCK_RECOVER_TIME = 0.45
+INSPECT_MAX_ERROR = 65
+# =========================================================
+# ---------------- STATES ---------------------------------
+# =========================================================
+FOLLOW_LINE = "FOLLOW_LINE"
+INSPECT_SYMBOL = "INSPECT_SYMBOL"
+DO_ACTION = "DO_ACTION"
+COOLDOWN = "COOLDOWN"
+
+# =========================================================
+# ---------------- GPIO SETUP -----------------------------
+# =========================================================
+GPIO.setmode(GPIO.BCM)
+GPIO.setwarnings(False)
+
+for pin in (ENA, IN1, IN2, ENB, IN3, IN4):
+    GPIO.setup(pin, GPIO.OUT)
+    GPIO.output(pin, False)
+
+pwm_l = GPIO.PWM(ENA, PWM_FREQ)
+pwm_r = GPIO.PWM(ENB, PWM_FREQ)
+pwm_l.start(0)
+pwm_r.start(0)
+
+# =========================================================
+# ---------------- MOTOR CONTROL --------------------------
+# =========================================================
+def set_motors(left, right):
+    left = max(-100.0, min(100.0, float(left)))
+    right = max(-100.0, min(100.0, float(right)))
+
+    GPIO.output(IN1, left >= 0)
+    GPIO.output(IN2, left < 0)
+    GPIO.output(IN3, right >= 0)
+    GPIO.output(IN4, right < 0)
+
+    pwm_l.ChangeDutyCycle(abs(left))
+    pwm_r.ChangeDutyCycle(abs(right))
+
+def stop():
+    GPIO.output(IN1, False)
+    GPIO.output(IN2, False)
+    GPIO.output(IN3, False)
+    GPIO.output(IN4, False)
+    pwm_l.ChangeDutyCycle(0)
+    pwm_r.ChangeDutyCycle(0)
+
+# =========================================================
+# ---------------- PID ------------------------------------
+# =========================================================
+pid_integral = 0.0
+pid_prev_error = 0.0
+pid_prev_time = time.time()
+
+def pid_update(error):
+    global pid_integral, pid_prev_error, pid_prev_time
+
+    now = time.time()
+    dt = now - pid_prev_time
+    pid_prev_time = now
+    if dt <= 0:
+        dt = 1e-3
+
+    pid_integral += error * dt
+    derivative = (error - pid_prev_error) / dt
+    pid_prev_error = error
+
+    out = (KP * error) + (KI * pid_integral) + (KD * derivative)
+
+    if out > BASESPEED:
+        out = BASESPEED
+    elif out < -BASESPEED:
+        out = -BASESPEED
+
+    return out
+
+# =========================================================
+# ---------------- CAMERA ---------------------------------
+# =========================================================
+picam2 = Picamera2()
+picam2.configure(
+    picam2.create_preview_configuration(
+        main={"format": "BGR888", "size": (FRAME_W, FRAME_H)}
+    )
+)
+picam2.start()
+time.sleep(1.0)
+# =========================================================
+# ---------------- LOAD TEMPLATE FEATURES -----------------
+# =========================================================
+def load_template_features():
+    feats = {}
+
+    for label, path_list in TEMPLATES.items():
+        feats[label] = []
+
+        for path in path_list:
+            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                print("Missing template:", path)
+                continue
+
+            img = cv2.GaussianBlur(img, (3, 3), 0)
+            kp, des = orb.detectAndCompute(img, None)
+            feats[label].append((kp, des, path))
+
+    loaded_info = {}
+    for label, items in feats.items():
+        loaded_info[label] = len(items)
+    print("Loaded templates:", loaded_info)
+
+    return feats
+
+template_feats = load_template_features()
+# =========================================================
+# ---------------- COLOUR HELPERS -------------------------
+# =========================================================
+def get_line_roi(frame):
+    h, w = frame.shape[:2]
+    roi_y = int(h * ROI_START)
+    return frame[roi_y:, :], roi_y
+
+def clean_colour_mask(mask):
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, COLOUR_KERNEL)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, COLOUR_KERNEL)
+    return mask
+
+def colour_area_in_line_roi(frame, lower, upper):
+    roi, _ = get_line_roi(frame)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, lower, upper)
+    mask = clean_colour_mask(mask)
+    return cv2.countNonZero(mask), mask
+
+def find_line_black(frame):
+    h, w = frame.shape[:2]
+    roi_y = int(h * ROI_START)
+    roi = frame[roi_y:, :]
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (BLUR_K, BLUR_K), 0)
+
+    bw = cv2.adaptiveThreshold(
+        blurred, 255,
+        cv2.ADAPTIVE_THRESH_MEAN_C,
+        cv2.THRESH_BINARY_INV,
+        THRESH_BLOCK, THRESH_C
+    )
+
+    cnts, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    valid = [c for c in cnts if cv2.contourArea(c) >= MIN_AREA]
+    if not valid:
+        return None, None, bw, None
+
+    cnt = max(valid, key=cv2.contourArea)
+    M = cv2.moments(cnt)
+    if M["m00"] == 0:
+        return None, None, bw, None
+
+    cx = int(M["m10"] / M["m00"])
+    cy = int(M["m01"] / M["m00"]) + roi_y
+
+    cnt_full = cnt.copy()
+    cnt_full[:, :, 1] += roi_y
+
+    return cx, cy, bw, cnt_full
+
+def find_line_colour(frame, lower, upper):
+    roi, roi_y = get_line_roi(frame)
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, lower, upper)
+    mask = clean_colour_mask(mask)
+
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    valid = [c for c in cnts if cv2.contourArea(c) >= COLOUR_MIN_AREA]
+    if not valid:
+        return None, None, mask, None
+
+    cnt = max(valid, key=cv2.contourArea)
+    M = cv2.moments(cnt)
+    if M["m00"] == 0:
+        return None, None, mask, None
+
+    cx = int(M["m10"] / M["m00"])
+    cy = int(M["m01"] / M["m00"]) + roi_y
+
+    cnt_full = cnt.copy()
+    cnt_full[:, :, 1] += roi_y
+
+    return cx, cy, mask, cnt_full
+
+def find_line(frame, mode):
+    if mode == FOLLOW_RED:
+        return find_line_colour(frame, LOWER_RED, UPPER_RED)
+    elif mode == FOLLOW_YELLOW:
+        return find_line_colour(frame, LOWER_YELLOW, UPPER_YELLOW)
+    else:
+        return find_line_black(frame)
+
+def update_track_mode(frame, current_mode):
+    global colour_lost_count
+
+    red_area, _ = colour_area_in_line_roi(frame, LOWER_RED, UPPER_RED)
+    yellow_area, _ = colour_area_in_line_roi(frame, LOWER_YELLOW, UPPER_YELLOW)
+
+    if not ALLOW_RED:
+        red_area = 0
+    if not ALLOW_YELLOW:
+        yellow_area = 0
+
+    if current_mode == FOLLOW_BLACK:
+        if ALLOW_RED and red_area > COLOUR_TRIGGER_AREA and red_area > yellow_area:
+            colour_lost_count = 0
+            return FOLLOW_RED
+        elif ALLOW_YELLOW and yellow_area > COLOUR_TRIGGER_AREA and yellow_area > red_area:
+            colour_lost_count = 0
+            return FOLLOW_YELLOW
+        return FOLLOW_BLACK
+
+    elif current_mode == FOLLOW_RED:
+        if not ALLOW_RED:
+            colour_lost_count = 0
+            return FOLLOW_BLACK
+
+        if red_area > COLOUR_MIN_AREA:
+            colour_lost_count = 0
+            return FOLLOW_RED
+        else:
+            colour_lost_count += 1
+            if colour_lost_count > COLOUR_LOST_LIMIT:
+                colour_lost_count = 0
+                return FOLLOW_BLACK
+            return FOLLOW_RED
+
+    elif current_mode == FOLLOW_YELLOW:
+        if not ALLOW_YELLOW:
+            colour_lost_count = 0
+            return FOLLOW_BLACK
+
+        if yellow_area > COLOUR_MIN_AREA:
+            colour_lost_count = 0
+            return FOLLOW_YELLOW
+        else:
+            colour_lost_count += 1
+            if colour_lost_count > COLOUR_LOST_LIMIT:
+                colour_lost_count = 0
+                return FOLLOW_BLACK
+            return FOLLOW_YELLOW
+
+    return FOLLOW_BLACK
+# =========================================================
+# ---------------- SYMBOL HELPERS -------------------------
+# =========================================================
+def preprocess_live(roi_bgr):
+    g = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(g, (3, 3), 0)
+
+def match_orb(live_gray, template_feats):
+    kp2, des2 = orb.detectAndCompute(live_gray, None)
+    if des2 is None or len(kp2) < 8:
+        return "None", 0
+
+    best_name = "None"
+    best_good = 0
+
+    for label, template_list in template_feats.items():
+        for kp1, des1, path in template_list:
+            if des1 is None:
+                continue
+
+            matches = bf.knnMatch(des1, des2, k=2)
+            good = 0
+
+            for m_n in matches:
+                if len(m_n) != 2:
+                    continue
+                m, n = m_n
+                if m.distance < 0.75 * n.distance:
+                    good += 1
+
+            if good > best_good:
+                best_good = good
+                best_name = label
+
+    return best_name, best_good
+
+def get_symbol_roi(frame):
+    h, w = frame.shape[:2]
+
+    y1 = int(h * 0.08)
+    y2 = int(h * 0.45)
+    x1 = int(w * 0.20)
+    x2 = int(w * 0.80)
+
+    roi = frame[y1:y2, x1:x2]
+    return roi, (x1, y1, x2, y2)
+
+def symbol_candidate_present(frame):
+    roi, (x1, y1, x2, y2) = get_symbol_roi(frame)
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    _, th = cv2.threshold(blur, 140, 255, cv2.THRESH_BINARY_INV)
+
+    kernel = np.ones((5, 5), np.uint8)
+    th = cv2.morphologyEx(th, cv2.MORPH_OPEN, kernel)
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, kernel)
+
+    cnts, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    best_area = 0
+    best_box = None
+    cx_roi = roi.shape[1] // 2
+
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < CANDIDATE_MIN_AREA:
+            continue
+
+        x, y, w, h = cv2.boundingRect(c)
+        if h == 0 or w == 0:
+            continue
+
+        if y > roi.shape[0] * 0.65:
+            continue
+
+        aspect = w / float(h)
+        fill = area / float(w * h)
+
+        if aspect > 3.2 or aspect < 0.35:
+            continue
+
+        if w < 45 or h < 45:
+            continue
+
+        obj_cx = x + w // 2
+        if abs(obj_cx - cx_roi) > roi.shape[1] * 0.30:
+            continue
+
+        if (y + h) > int(roi.shape[0] * 0.92):
+            continue
+
+        if fill < 0.18:
+            continue
+
+        if area > best_area:
+            best_area = area
+            best_box = (x + x1, y + y1, x + w + x1, y + h + y1)
+
+    return (best_area > 0), best_area, best_box, th, (x1, y1, x2, y2)
+def classify_symbol_frame(frame):
+    roi, _ = get_symbol_roi(frame)
+    live_gray = preprocess_live(roi)
+    symbol_now, good = match_orb(live_gray, template_feats)
+
+    if good >= MIN_GOOD:
+        return symbol_now, good
+    return "None", good
+
+def majority_vote(votes):
+    filtered = [v for v in votes if v != "None"]
+    if not filtered:
+        return "None", 0
+    counts = Counter(filtered)
+    best_label, best_count = counts.most_common(1)[0]
+    return best_label, best_count
+
+# =========================================================
+# ---------------- ACTIONS --------------------------------
+# =========================================================
+def do_symbol_action(label):
+    print("ACTION:", label)
+
+    if label == "Warning":
+        stop()
+        time.sleep(STOP_AFTER_WARNING)
+
+    elif label == "Emergency":
+        stop()
+        time.sleep(STOP_AFTER_EMERGENCY)
+
+    elif label == "Recycle":
+        set_motors(RECYCLE_SPIN_SPEED, -RECYCLE_SPIN_SPEED)
+        time.sleep(RECYCLE_SPIN_TIME)
+        stop()
+        time.sleep(0.2)
+
+    elif label in ("QR", "Fingerprint"):
+        stop()
+        time.sleep(0.4)
+        # =========================================================
+# ---------------- DRAWING --------------------------------
+# =========================================================
+def draw_overlay(frame, cx, cy, line_cnt, error, ls, rs, status, mode, fps,
+                 final_label, symbol_now, good, state,
+                 symbol_roi_box=None, candidate_box=None, track_mode_text="BLACK"):
+    h, w = frame.shape[:2]
+    centre = w // 2
+    roi_y = int(h * ROI_START)
+
+    cv2.line(frame, (0, roi_y), (w, roi_y), (0, 120, 0), 2)
+    cv2.line(frame, (centre, 0), (centre, h), (60, 60, 60), 1)
+
+    if line_cnt is not None:
+        cv2.drawContours(frame, [line_cnt], -1, (0, 200, 0), 2)
+
+    if cx is not None and cy is not None:
+        cv2.circle(frame, (cx, cy), 6, (0, 255, 255), -1)
+
+    if symbol_roi_box is not None:
+        x1, y1, x2, y2 = symbol_roi_box
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 200, 0), 2)
+
+    if candidate_box is not None:
+        x1, y1, x2, y2 = candidate_box
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+
+    cv2.putText(frame, f"STATE: {state}", (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 255), 2)
+
+    cv2.putText(frame, f"It is a: {final_label}", (10, 65),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 0, 255), 2)
+
+    cv2.putText(frame, f"Now: {symbol_now} good={good}", (10, 100),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 0, 0), 2)
+
+    cv2.putText(frame, f"Track: {track_mode_text}", (10, 135),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 180, 255), 2)
+
+    cv2.putText(frame, f"Allow R:{ALLOW_RED} Y:{ALLOW_YELLOW}", (10, 165),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.60, (200, 200, 0), 2)
+
+    cv2.putText(frame, "%s | %s | err=%d | L=%d R=%d | fps=%.1f" %
+                (status, mode, int(error), int(ls), int(rs), fps),
+                (10, 195), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 180, 0), 2)
+    # =========================================================
+# ---------------- MAIN LOOP ------------------------------
+# =========================================================
+state = FOLLOW_LINE
+last_error = 0
+ls, rs = 0.0, 0.0
+fps = 0.0
+_fps_count = 0
+_fps_t = time.time()
+show_bw = False
+
+inspect_start = 0.0
+inspect_votes = []
+locked_symbol = "None"
+symbol_now = "None"
+good = 0
+candidate_seen_count = 0
+cooldown_until = 0.0
+display_label_until = 0.0
+action_label = "None"
+last_candidate_box = None
+
+try:
+    while True:
+        now = time.time()
+        frame = picam2.capture_array()
+        centre = frame.shape[1] // 2
+
+        if state in (FOLLOW_LINE, COOLDOWN):
+            track_mode = update_track_mode(frame, track_mode)
+
+        cx, cy, bw, line_cnt = find_line(frame, track_mode)
+
+        cand_present, cand_area, cand_box, symbol_mask, symbol_roi_box = symbol_candidate_present(frame)
+        if cand_present:
+            candidate_seen_count += 1
+            last_candidate_box = cand_box
+        else:
+            candidate_seen_count = 0
+            last_candidate_box = None
+
+        status = "TRACKING"
+        mode = "PID"
+        error = last_error
+
+        # ---------------- FOLLOW_LINE ----------------
+        if state == FOLLOW_LINE:
+            if cx is not None:
+                error = cx - centre
+                last_error = error
+
+                correction = pid_update(error)
+
+                if abs(error) > DEADZONE:
+                    mode = "HARD TURN"
+                    if error > 0:
+                        ls, rs = HARD_TURN, -HARD_TURN
+                    else:
+                        ls, rs = -HARD_TURN, HARD_TURN
+                else:
+                    mode = "PID"
+                    ls = float(np.clip(BASESPEED - correction, -100, 100))
+                    rs = float(np.clip(BASESPEED + correction, -100, 100))
+
+                set_motors(ls, rs)
+                status = "TRACKING"
+            else:
+                mode = "SEARCH"
+                if last_error > 0:
+                    ls, rs = HARD_TURN, -HARD_TURN
+                    set_motors(ls, rs)
+                elif last_error < 0:
+                    ls, rs = -HARD_TURN, HARD_TURN
+                    set_motors(ls, rs)
+                else:
+                    ls, rs = HARD_TURN, -HARD_TURN
+                    set_motors(ls, rs)
+
+                status = "SEARCH"
+                error = last_error
+
+            if (now >= cooldown_until and
+                candidate_seen_count >= CANDIDATE_CONFIRM_FRAMES and
+                (cx is None or abs(error) <= INSPECT_MAX_ERROR)):
+                stop()
+                inspect_start = now
+                inspect_votes = []
+                symbol_now = "None"
+                good = 0
+                state = INSPECT_SYMBOL
+                       # ---------------- INSPECT_SYMBOL ----------------
+        elif state == INSPECT_SYMBOL:
+            stop()
+            status = "INSPECT"
+            mode = "STOP"
+
+            symbol_now, good = classify_symbol_frame(frame)
+            if symbol_now != "None":
+                inspect_votes.append(symbol_now)
+
+            if now - inspect_start >= INSPECT_TIME:
+                best_label, best_count = majority_vote(inspect_votes)
+
+                if best_label != "None" and best_count >= 2:
+                    locked_symbol = best_label
+                    action_label = best_label
+                    display_label_until = now + DISPLAY_LOCK_TIME
+                    state = DO_ACTION
+                else:
+                    cooldown_until = time.time() + NO_LOCK_RECOVER_TIME
+                    state = COOLDOWN
+
+                candidate_seen_count = 0
+                last_candidate_box = None
+
+        # ---------------- DO_ACTION ----------------
+        elif state == DO_ACTION:
+            stop()
+            status = "ACTION"
+            mode = action_label
+
+            do_symbol_action(action_label)
+
+            cooldown_until = time.time() + ACTION_COOLDOWN
+            state = COOLDOWN
+
+        # ---------------- COOLDOWN ----------------
+        elif state == COOLDOWN:
+            if cx is not None:
+                error = cx - centre
+                last_error = error
+
+                correction = pid_update(error)
+
+                if abs(error) > DEADZONE:
+                    mode = "HARD TURN"
+                    if error > 0:
+                        ls, rs = HARD_TURN, -HARD_TURN
+                    else:
+                        ls, rs = -HARD_TURN, HARD_TURN
+                else:
+                    mode = "PID"
+                    ls = float(np.clip(BASESPEED - correction, -100, 100))
+                    rs = float(np.clip(BASESPEED + correction, -100, 100))
+
+                set_motors(ls, rs)
+                status = "COOLDOWN_TRACK"
+            else:
+                mode = "SEARCH"
+                if last_error > 0:
+                    ls, rs = HARD_TURN, -HARD_TURN
+                    set_motors(ls, rs)
+                elif last_error < 0:
+                    ls, rs = -HARD_TURN, HARD_TURN
+                    set_motors(ls, rs)
+                else:
+                    ls, rs = HARD_TURN, -HARD_TURN
+                    set_motors(ls, rs)
+
+                status = "COOLDOWN_SEARCH"
+                error = last_error
+
+            if now >= cooldown_until:
+                state = FOLLOW_LINE
+                candidate_seen_count = 0
+
+        # ---------------- DISPLAY LABEL ----------------
+        final_label = locked_symbol if now <= display_label_until else "None"
+        if now > display_label_until:
+            locked_symbol = "None"
+
+        # ---------------- FPS ----------------
+        _fps_count += 1
+        tnow = time.time()
+        if tnow - _fps_t >= 0.5:
+            fps = _fps_count / (tnow - _fps_t)
+            _fps_count = 0
+            _fps_t = tnow
+       # ---------------- DRAW ----------------
+        draw_overlay(
+            frame, cx, cy, line_cnt, error, ls, rs, status, mode, fps,
+            final_label, symbol_now, good, state,
+            symbol_roi_box=symbol_roi_box,
+            candidate_box=last_candidate_box,
+            track_mode_text=track_mode
+        )
+
+        cv2.imshow("Line Follower + Sequential Symbol", frame)
+        if show_bw:
+            cv2.imshow("Threshold", bw)
+            cv2.imshow("SymbolMask", symbol_mask)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('t'):
+            show_bw = not show_bw
+            if not show_bw:
+                try:
+                    cv2.destroyWindow("Threshold")
+                except:
+                    pass
+                try:
+                    cv2.destroyWindow("SymbolMask")
+                except:
+                    pass
+
+finally:
+    stop()
+    picam2.stop()
+    GPIO.cleanup()
+    cv2.destroyAllWindows()
