@@ -1,0 +1,530 @@
+import cv2
+import numpy as np
+from picamera2 import Picamera2
+import RPi.GPIO as GPIO
+import time
+
+# =========================================================
+# ---------------- LINE FOLLOW TUNING ---------------------
+# =========================================================
+BASESPEED = 26
+HARD_TURN = 55
+DEADZONE = 45
+KP, KI, KD = 0.1, 0.000, 0.0
+
+# =========================================================
+# ---------------- CAMERA / VISION ------------------------
+# =========================================================
+FRAME_W, FRAME_H = 640, 480
+ROI_START = 0.1
+BLUR_K = 5
+THRESH_BLOCK = 31
+THRESH_C = 10
+MIN_AREA = 500
+
+# Arrow detection zone = top part of frame
+ARROW_ZONE_BOTTOM = 0.8
+ARROW_MIN_AREA = 2500
+
+# lock settings
+ARROW_LOCK_FRAMES = 5          # how many good frames needed to lock
+ARROW_DETECT_HOLD = 0.9        # max time to spend stopped checking arrow
+ARROW_ACTION_COOLDOWN = 1.8    # cooldown after action
+
+# Turn timings for arrows
+TURN_TIME_LEFT = 0.6
+TURN_TIME_RIGHT = 0.60
+TURN_TIME_UP = 0.20
+TURN_TIME_DOWN = 0.55
+
+# =========================================================
+# ---------------- GPIO PINS ------------------------------
+# =========================================================
+ENA = 18
+ENB = 13
+IN1 = 23
+IN2 = 24
+IN3 = 27
+IN4 = 22
+PWM_FREQ = 500
+
+# =========================================================
+# ---------------- GPIO SETUP -----------------------------
+# =========================================================
+GPIO.setmode(GPIO.BCM)
+GPIO.setwarnings(False)
+for pin in (ENA, IN1, IN2, ENB, IN3, IN4):
+    GPIO.setup(pin, GPIO.OUT)
+    GPIO.output(pin, False)
+
+pwm_l = GPIO.PWM(ENA, PWM_FREQ)
+pwm_r = GPIO.PWM(ENB, PWM_FREQ)
+pwm_l.start(0)
+pwm_r.start(0)
+
+# =========================================================
+# ---------------- MOTOR CONTROL --------------------------
+# =========================================================
+def set_motors(left, right):
+    left = max(-100.0, min(100.0, float(left)))
+    right = max(-100.0, min(100.0, float(right)))
+
+    GPIO.output(IN1, left >= 0)
+    GPIO.output(IN2, left < 0)
+    GPIO.output(IN3, right >= 0)
+    GPIO.output(IN4, right < 0)
+
+    pwm_l.ChangeDutyCycle(abs(left))
+    pwm_r.ChangeDutyCycle(abs(right))
+
+def stop():
+    for pin in (IN1, IN2, IN3, IN4):
+        GPIO.output(pin, False)
+    pwm_l.ChangeDutyCycle(0)
+    pwm_r.ChangeDutyCycle(0)
+    # =========================================================
+# ---------------- PID ------------------------------------
+# =========================================================
+pid_integral = 0.0
+pid_prev_error = 0.0
+pid_prev_time = time.time()
+
+def pid_update(error):
+    global pid_integral, pid_prev_error, pid_prev_time
+
+    now = time.time()
+    dt = now - pid_prev_time
+    pid_prev_time = now
+    if dt <= 0:
+        dt = 1e-3
+
+    pid_integral += error * dt
+    derivative = (error - pid_prev_error) / dt
+    pid_prev_error = error
+
+    out = (KP * error) + (KI * pid_integral) + (KD * derivative)
+
+    if out > BASESPEED:
+        out = BASESPEED
+    elif out < -BASESPEED:
+        out = -BASESPEED
+
+    pid_prev_error = error
+    return out
+
+# =========================================================
+# ---------------- CAMERA ---------------------------------
+# =========================================================
+picam2 = Picamera2()
+picam2.configure(
+    picam2.create_preview_configuration(
+        main={"format": "BGR888", "size": (FRAME_W, FRAME_H)}
+    )
+)
+picam2.start()
+time.sleep(1.0)
+
+# =========================================================
+# ---------------- LINE FOLLOWING -------------------------
+# =========================================================
+def find_line(frame):
+    h, w = frame.shape[:2]
+    roi_y = int(h * ROI_START)
+    roi = frame[roi_y:, :]
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (BLUR_K, BLUR_K), 0)
+    bw = cv2.adaptiveThreshold(
+        blurred, 255,
+        cv2.ADAPTIVE_THRESH_MEAN_C,
+        cv2.THRESH_BINARY_INV,
+        THRESH_BLOCK, THRESH_C
+    )
+
+    cnts, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    valid = [c for c in cnts if cv2.contourArea(c) >= MIN_AREA]
+    if not valid:
+        return None, None, bw, None
+
+    cnt = max(valid, key=cv2.contourArea)
+    M = cv2.moments(cnt)
+    if M["m00"] == 0:
+        return None, None, bw, None
+
+    cx = int(M["m10"] / M["m00"])
+    cy = int(M["m01"] / M["m00"]) + roi_y
+
+    cnt_full = cnt.copy()
+    cnt_full[:, :, 1] += roi_y
+
+    return cx, cy, bw, cnt_full
+# =========================================================
+# ---------------- ARROW DETECTION ------------------------
+# =========================================================
+def symbol_mask(f):
+    hsv = cv2.cvtColor(f, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, (0, 100, 50), (179, 255, 255))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    return m
+
+def circularity(c):
+    A = cv2.contourArea(c)
+    P = cv2.arcLength(c, True)
+    return 0.0 if P == 0 else float(4 * np.pi * A / (P * P))
+
+def solidity(c):
+    area = cv2.contourArea(c)
+    hull = cv2.convexHull(c)
+    hull_area = cv2.contourArea(hull)
+    return 0.0 if hull_area == 0 else float(area / hull_area)
+
+def extent(c):
+    x, y, w, h = cv2.boundingRect(c)
+    area = cv2.contourArea(c)
+    return 0.0 if w * h == 0 else float(area / (w * h))
+
+def contour_centroid(c):
+    M = cv2.moments(c)
+    if M["m00"] == 0:
+        return None
+    cx = int(M["m10"] / M["m00"])
+    cy = int(M["m01"] / M["m00"])
+    return (cx, cy)
+
+def arrow_direction(c):
+    center = contour_centroid(c)
+    if center is None:
+        return "Unknown", None, None
+
+    cx, cy = center
+    pts = c.reshape(-1, 2)
+
+    d2 = (pts[:, 0] - cx) ** 2 + (pts[:, 1] - cy) ** 2
+    tip = tuple(pts[np.argmax(d2)])
+
+    dx = tip[0] - cx
+    dy = tip[1] - cy
+
+    # same mapping you were using
+    if abs(dx) > abs(dy):
+        direction = "Left" if dx > 0 else "Right"
+    else:
+        direction = "Up" if dy > 0 else "Down"
+
+    return direction, center, tip
+
+def is_arrow(c):
+    P = cv2.arcLength(c, True)
+    approx = cv2.approxPolyDP(c, 0.02 * P, True)
+    v = len(approx)
+    circ = circularity(c)
+    sol = solidity(c)
+    ext = extent(c)
+
+    if cv2.contourArea(c) < ARROW_MIN_AREA:
+        return False, v, circ, sol, ext
+
+    if v == 9 and 0.18 <= circ <= 0.55 and 0.45 <= sol <= 0.90 and 0.20 <= ext <= 0.75:
+        return True, v, circ, sol, ext
+
+    return False, v, circ, sol, ext
+
+def detect_arrow(frame):
+    h, w = frame.shape[:2]
+    zone_h = int(h * ARROW_ZONE_BOTTOM)
+    roi = frame[:zone_h, :]
+
+    mask = symbol_mask(roi)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    arrow_text = "No Arrow"
+    center_pt = None
+    tip_pt = None
+    v, circ, sol, ext = 0, 0.0, 0.0, 0.0
+    chosen_contour = None
+    detected_dir = None
+
+    if contours:
+        c = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(c) > 3000:
+            ok, v, circ, sol, ext = is_arrow(c)
+            if ok:
+                direction, center_pt, tip_pt = arrow_direction(c)
+                arrow_text = f"{direction} Arrow"
+                detected_dir = direction
+                chosen_contour = c.copy()
+
+    return detected_dir, arrow_text, mask, chosen_contour, center_pt, tip_pt, v, circ, sol, ext, zone_h
+# =========================================================
+# ---------------- ARROW LOCK -----------------------------
+# =========================================================
+def lock_arrow_direction():
+    """
+    Stop car and inspect for a short moment.
+    Lock arrow only if same direction appears enough good frames.
+    """
+    counts = {"Left": 0, "Right": 0, "Up": 0, "Down": 0}
+    best_dir = None
+    best_count = 0
+
+    start_t = time.time()
+    final_mask = None
+    final_cnt = None
+    final_center = None
+    final_tip = None
+    final_v, final_circ, final_sol, final_ext = 0, 0.0, 0.0, 0.0
+    final_zone_h = int(FRAME_H * ARROW_ZONE_BOTTOM)
+
+    stop()
+    time.sleep(0.08)
+
+    while time.time() - start_t < ARROW_DETECT_HOLD:
+        frame = picam2.capture_array()
+
+        detected_dir, arrow_text, arrow_mask, arrow_cnt, center_pt, tip_pt, v, circ, sol, ext, zone_h = detect_arrow(frame)
+
+        final_mask = arrow_mask
+        final_cnt = arrow_cnt
+        final_center = center_pt
+        final_tip = tip_pt
+        final_v, final_circ, final_sol, final_ext = v, circ, sol, ext
+        final_zone_h = zone_h
+
+        if detected_dir is not None:
+            counts[detected_dir] += 1
+
+            if counts[detected_dir] > best_count:
+                best_count = counts[detected_dir]
+                best_dir = detected_dir
+
+            if best_count >= ARROW_LOCK_FRAMES:
+                return (
+                    best_dir,
+                    frame,
+                    final_mask,
+                    final_cnt,
+                    final_center,
+                    final_tip,
+                    final_v,
+                    final_circ,
+                    final_sol,
+                    final_ext,
+                    final_zone_h
+                )
+
+        show = frame.copy()
+        txt = "Locking Arrow..." if best_dir is None else f"Locking Arrow... {best_dir} ({best_count}/{ARROW_LOCK_FRAMES})"
+        cv2.putText(show, txt, (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+        cv2.imshow("Line Follower + Arrow", show)
+        cv2.imshow("Arrow Mask", arrow_mask)
+
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            return None, frame, final_mask, final_cnt, final_center, final_tip, final_v, final_circ, final_sol, final_ext, final_zone_h
+
+    return (
+        best_dir if best_count > 0 else None,
+        frame,
+        final_mask,
+        final_cnt,
+        final_center,
+        final_tip,
+        final_v,
+        final_circ,
+        final_sol,
+        final_ext,
+        final_zone_h
+    )
+
+# =========================================================
+# ---------------- ARROW ACTION ---------------------------
+# =========================================================
+def do_arrow_action(direction):
+    if direction == "Left":
+        set_motors(-HARD_TURN, HARD_TURN)
+        time.sleep(TURN_TIME_LEFT)
+        stop()
+        time.sleep(0.05)
+
+    elif direction == "Right":
+        set_motors(HARD_TURN, -HARD_TURN)
+        time.sleep(TURN_TIME_RIGHT)
+        stop()
+        time.sleep(0.05)
+
+    elif direction == "Up":
+        set_motors(BASESPEED, BASESPEED)
+        time.sleep(TURN_TIME_UP)
+        stop()
+        time.sleep(0.05)
+
+    elif direction == "Down":
+        set_motors(HARD_TURN, -HARD_TURN)
+        time.sleep(TURN_TIME_DOWN)
+        stop()
+        time.sleep(0.05)
+        # =========================================================
+# ---------------- DRAWING --------------------------------
+# =========================================================
+def draw_overlay(frame, cx, cy, line_cnt, error, ls, rs, status, mode, fps,
+                 arrow_text, arrow_cnt, center_pt, tip_pt, zone_h, v, circ, sol, ext):
+    h, w = frame.shape[:2]
+    centre = w // 2
+    roi_y = int(h * ROI_START)
+
+    cv2.line(frame, (0, roi_y), (w, roi_y), (0, 120, 0), 2)
+    cv2.line(frame, (0, zone_h), (w, zone_h), (255, 0, 255), 2)
+    cv2.line(frame, (centre, 0), (centre, h), (60, 60, 60), 1)
+
+    if line_cnt is not None:
+        cv2.drawContours(frame, [line_cnt], -1, (0, 200, 0), 2)
+
+    if cx is not None and cy is not None:
+        cv2.circle(frame, (cx, cy), 6, (0, 255, 255), -1)
+
+    if arrow_cnt is not None:
+        cv2.drawContours(frame, [arrow_cnt], -1, (0, 255, 0), 3)
+
+    if center_pt is not None:
+        cv2.circle(frame, center_pt, 6, (255, 0, 0), -1)
+
+    if tip_pt is not None and center_pt is not None:
+        cv2.circle(frame, tip_pt, 8, (255, 255, 0), -1)
+        cv2.line(frame, center_pt, tip_pt, (255, 255, 0), 2)
+
+    cv2.putText(frame, "%s | %s | err=%d | L=%d R=%d | fps=%.1f" %
+                (status, mode, int(error), int(ls), int(rs), fps),
+                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+
+    cv2.putText(frame, arrow_text, (10, 60),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
+
+    cv2.putText(frame, f"V={v} C={circ:.2f} Sol={sol:.2f} Ext={ext:.2f}", (10, 88),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 0), 2)
+    # =========================================================
+# ---------------- MAIN LOOP ------------------------------
+# =========================================================
+last_error = 0
+ls, rs = 0.0, 0.0
+fps = 0.0
+_fps_count = 0
+_fps_t = time.time()
+show_bw = False
+show_arrow_mask = False
+
+last_arrow_action_time = 0
+arrow_candidate_frames = 0
+PRELOCK_TRIGGER_FRAMES = 2   # must see a possible arrow this many frames before stopping to lock
+
+try:
+    while True:
+        frame = picam2.capture_array()
+        centre = frame.shape[1] // 2
+
+        detected_dir, arrow_text, arrow_mask, arrow_cnt, center_pt, tip_pt, v, circ, sol, ext, zone_h = detect_arrow(frame)
+
+        now = time.time()
+
+        # if arrow seen, count candidate frames
+        if detected_dir is not None:
+            arrow_candidate_frames += 1
+        else:
+            arrow_candidate_frames = 0
+
+        # stop and lock only after a few initial good frames
+        if (
+            arrow_candidate_frames >= PRELOCK_TRIGGER_FRAMES
+            and (now - last_arrow_action_time) > ARROW_ACTION_COOLDOWN
+        ):
+            locked_dir, lock_frame, lock_mask, lock_cnt, lock_center, lock_tip, lock_v, lock_circ, lock_sol, lock_ext, lock_zone_h = lock_arrow_direction()
+
+            if locked_dir is not None:
+                draw_frame = lock_frame.copy()
+                draw_overlay(
+                    draw_frame, None, None, None, 0, 0, 0,
+                    "ARROW LOCKED", "LOCK", fps,
+                    f"{locked_dir} Arrow LOCKED", lock_cnt, lock_center, lock_tip,
+                    lock_zone_h, lock_v, lock_circ, lock_sol, lock_ext
+                )
+                cv2.imshow("Line Follower + Arrow", draw_frame)
+                cv2.imshow("Arrow Mask", lock_mask)
+                cv2.waitKey(1)
+
+                do_arrow_action(locked_dir)
+                last_arrow_action_time = time.time()
+
+            arrow_candidate_frames = 0
+            continue
+
+        # ---------- Line following ----------
+        cx, cy, bw, line_cnt = find_line(frame)
+
+        if cx is not None:
+            error = cx - centre
+            last_error = error
+
+            correction = pid_update(error)
+
+            if abs(error) > DEADZONE:
+                mode = "HARD TURN"
+                if error > 0:
+                    ls, rs = HARD_TURN, -HARD_TURN
+                else:
+                    ls, rs = -HARD_TURN, HARD_TURN
+            else:
+                mode = "PID"
+                ls = float(np.clip(BASESPEED - correction, -100, 100))
+                rs = float(np.clip(BASESPEED + correction, -100, 100))
+
+            set_motors(ls, rs)
+            status = "TRACKING"
+
+        else:
+            mode = "SEARCH"
+            if last_error > 0:
+                ls, rs = HARD_TURN, -HARD_TURN
+                set_motors(ls, rs)
+            elif last_error < 0:
+                ls, rs = -HARD_TURN, HARD_TURN
+                set_motors(ls, rs)
+            else:
+                ls, rs = 0.0, 0.0
+                stop()
+            status = "SEARCH" if last_error != 0 else "STOPPED"
+            error = last_error
+
+        _fps_count += 1
+        tnow = time.time()
+        if tnow - _fps_t >= 0.5:
+            fps = _fps_count / (tnow - _fps_t)
+            _fps_count = 0
+            _fps_t = tnow
+
+        draw_overlay(
+            frame, cx, cy, line_cnt, error, ls, rs, status, mode, fps,
+            arrow_text, arrow_cnt, center_pt, tip_pt, zone_h, v, circ, sol, ext
+        )
+
+        cv2.imshow("Line Follower + Arrow", frame)
+        if show_bw:
+            cv2.imshow("Threshold", bw)
+        if show_arrow_mask:
+            cv2.imshow("Arrow Mask", arrow_mask)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('t'):
+            show_bw = not show_bw
+            if not show_bw:
+                cv2.destroyWindow("Threshold")
+        elif key == ord('m'):
+            show_arrow_mask = not show_arrow_mask
+            if not show_arrow_mask:
+                cv2.destroyWindow("Arrow Mask")
+
+finally:
+    stop()
+    picam2.stop()
+    GPIO.cleanup()
+    cv2.destroyAllWindows()
